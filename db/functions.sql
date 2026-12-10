@@ -162,7 +162,9 @@ RETURNS TABLE (
   WITH f AS (SELECT * FROM chit_funds WHERE id = p_chit_id),
   s AS (SELECT * FROM chit_schedule WHERE chit_id = p_chit_id AND month_no = p_month_no),
   deadline AS (
-    SELECT make_date(EXTRACT(YEAR FROM s.month_date)::int, EXTRACT(MONTH FROM s.month_date)::int, f.collect_to_day::int) AS d
+    -- Paying up to and including the draw date is on time; late only after the draw date
+    SELECT COALESCE(s.planned_draw_date,
+      make_date(EXTRACT(YEAR FROM s.month_date)::int, EXTRACT(MONTH FROM s.month_date)::int, f.draw_day::int)) AS d
     FROM s, f
   ),
   mem AS (

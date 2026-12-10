@@ -164,4 +164,7 @@ CREATE TABLE IF NOT EXISTS chit_draws (
   UNIQUE (chit_id, winner_member_id)   -- a member wins only once
 );
 
+-- Draw date changed by the user for one month (NULL = the chit's usual draw day)
+ALTER TABLE chit_schedule ADD COLUMN IF NOT EXISTS planned_draw_date DATE;
+
 COMMIT;

@@ -27,6 +27,11 @@ async function getChit(userId, id) {
   return chit;
 }
 
+// Draw date for a month: the date the user set, else the chit's usual draw day
+function drawDateOf(s, chit) {
+  return s.planned_draw_date || dayOf(s.month_date, chit.draw_day);
+}
+
 function monthNo(chit, raw) {
   return v.int(raw, 'month', { min: 1, max: chit.duration_months });
 }
@@ -60,7 +65,7 @@ router.get('/', async (req, res) => {
   const rows = await db.many(
     `SELECT f.*, x.current_month,
        (SELECT COUNT(*) FROM chit_members m WHERE m.chit_id = f.id) AS member_count,
-       s.month_date AS current_month_date, s.instalment_amount, s.payout_amount,
+       s.month_date AS current_month_date, s.planned_draw_date, s.instalment_amount, s.payout_amount,
        st.paid_count, st.collected, st.due_total,
        d.winner_member_id, wp.name AS winner_name, d.paid_out_on
      FROM chit_funds f
@@ -81,8 +86,8 @@ router.get('/', async (req, res) => {
   );
   res.json(rows.map((r) => ({
     ...r,
-    draw_date: r.current_month_date ? dayOf(r.current_month_date, r.draw_day) : null,
-    collect_deadline: r.current_month_date ? dayOf(r.current_month_date, r.collect_to_day) : null,
+    draw_date: r.current_month_date ? (r.planned_draw_date || dayOf(r.current_month_date, r.draw_day)) : null,
+    collect_deadline: r.current_month_date ? (r.planned_draw_date || dayOf(r.current_month_date, r.draw_day)) : null,
   })));
 });
 
@@ -162,7 +167,7 @@ router.get('/:id', async (req, res) => {
   res.json({
     ...chit,
     members,
-    schedule: schedule.map((s) => ({ ...s, draw_date_planned: dayOf(s.month_date, chit.draw_day) })),
+    schedule: schedule.map((s) => ({ ...s, draw_date_planned: drawDateOf(s, chit) })),
     member_dues: memberDues,
   });
 });
@@ -257,8 +262,8 @@ router.get('/:id/months/:m', async (req, res) => {
     month_no: m,
     schedule: sched,
     collect_from: dayOf(sched.month_date, chit.collect_from_day),
-    collect_deadline: dayOf(sched.month_date, chit.collect_to_day),
-    draw_date: dayOf(sched.month_date, chit.draw_day),
+    collect_deadline: drawDateOf(sched, chit), // late only after the draw date
+    draw_date: drawDateOf(sched, chit),
     members,
     totals: {
       due: members.reduce((s, x) => s + x.due_amount, 0),
@@ -298,24 +303,33 @@ router.delete('/:id/collections/:cid', async (req, res) => {
   res.json({ ok: true });
 });
 
-async function eligibleMembers(chitId, m) {
+// Members who have not won any month yet (the winner of month m itself also counts, for edits)
+async function openMembers(chitId, m) {
   return db.many(
-    `SELECT member_id, person_name, seat_no FROM chit_month_status($1, $2)
-     WHERE eligible AND won_month IS NULL ORDER BY seat_no`,
+    `SELECT member_id, person_name, seat_no, status FROM chit_month_status($1, $2)
+     WHERE won_month IS NULL OR won_month = $2 ORDER BY seat_no`,
     [chitId, m]
   );
 }
 
-// POST /chits/:id/months/:m/draw/pick — random pick from eligible members (not saved; call again to redraw)
+// The user picks who goes into the draw. Only those members are used, paid or not.
+function selectedMembers(open, raw) {
+  if (!Array.isArray(raw) || !raw.length) throw bad('Select at least one member for the draw');
+  const ids = new Set(raw.map((x) => Number(x)));
+  const chosen = open.filter((o) => ids.has(o.member_id));
+  if (chosen.length !== ids.size) throw bad('Some selected members have already won or are not in this chit');
+  return chosen;
+}
+
+// POST /chits/:id/months/:m/draw/pick — random pick from the members the user selected (not saved; call again to redraw)
 router.post('/:id/months/:m/draw/pick', async (req, res) => {
   const chit = await getChit(req.userId, req.params.id);
   const m = monthNo(chit, req.params.m);
   const done = await db.one('SELECT id FROM chit_draws WHERE chit_id = $1 AND month_no = $2', [chit.id, m]);
   if (done) throw bad(`The draw for month ${m} is already recorded`);
-  const eligible = await eligibleMembers(chit.id, m);
-  if (!eligible.length) throw bad('No member is eligible yet. Members must pay in full by the collection deadline.');
-  const winner = eligible[crypto.randomInt(eligible.length)];
-  res.json({ winner, eligible });
+  const chosen = selectedMembers(await openMembers(chit.id, m), req.body.member_ids);
+  const winner = chosen[crypto.randomInt(chosen.length)];
+  res.json({ winner, eligible: chosen });
 });
 
 // POST /chits/:id/months/:m/draw — confirm the winner and record the payout
@@ -323,14 +337,14 @@ router.post('/:id/months/:m/draw', async (req, res) => {
   const chit = await getChit(req.userId, req.params.id);
   const m = monthNo(chit, req.params.m);
   const winnerId = v.int(req.body.winner_member_id, 'winner_member_id', { min: 1 });
-  const eligible = await eligibleMembers(chit.id, m);
-  if (!eligible.some((e) => e.member_id === winnerId)) throw bad('This member is not eligible for this draw');
+  const open = await openMembers(chit.id, m);
+  if (!open.some((e) => e.member_id === winnerId)) throw bad('This member has already won or is not in this chit');
   const sched = await db.one('SELECT * FROM chit_schedule WHERE chit_id = $1 AND month_no = $2', [chit.id, m]);
   try {
     const row = await db.one(
       `INSERT INTO chit_draws (chit_id, month_no, winner_member_id, draw_date, payout_amount, paid_out_on, mode)
        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [chit.id, m, winnerId, v.date(req.body.draw_date, 'draw_date', { optional: true }) || today(),
+      [chit.id, m, winnerId, v.date(req.body.draw_date, 'draw_date', { optional: true }) || drawDateOf(sched, chit),
         v.amount(req.body.payout_amount ?? sched.payout_amount, 'payout_amount'),
         v.date(req.body.paid_out_on, 'paid_out_on', { optional: true }),
         req.body.paid_out_on ? v.mode(req.body.mode) : null]
@@ -343,18 +357,51 @@ router.post('/:id/months/:m/draw', async (req, res) => {
   }
 });
 
-// PATCH /chits/:id/months/:m/draw — mark payout as handed over
+// PATCH /chits/:id/months/:m/draw — change who gets the payout, the amount, or mark payout as handed over.
+// Only the fields sent are changed.
 router.patch('/:id/months/:m/draw', async (req, res) => {
   const chit = await getChit(req.userId, req.params.id);
   const m = monthNo(chit, req.params.m);
-  const row = await db.one(
-    `UPDATE chit_draws SET paid_out_on = $3, mode = $4, payout_amount = COALESCE($5, payout_amount)
-     WHERE chit_id = $1 AND month_no = $2 RETURNING *`,
-    [chit.id, m, v.date(req.body.paid_out_on, 'paid_out_on', { optional: true }) || today(), v.mode(req.body.mode),
-      v.amount(req.body.payout_amount, 'payout_amount', { optional: true })]
-  );
-  if (!row) throw notFound('Draw');
-  res.json(row);
+  const d = await db.one('SELECT * FROM chit_draws WHERE chit_id = $1 AND month_no = $2', [chit.id, m]);
+  if (!d) throw notFound('Draw');
+  const b = req.body;
+  let winnerId = d.winner_member_id;
+  if (b.winner_member_id !== undefined) {
+    winnerId = v.int(b.winner_member_id, 'winner_member_id', { min: 1 });
+    const open = await openMembers(chit.id, m);
+    if (!open.some((e) => e.member_id === winnerId)) throw bad('This member has already won another month or is not in this chit');
+  }
+  let paidOn = d.paid_out_on;
+  let mode = d.mode;
+  if (b.paid_out_on !== undefined) {
+    paidOn = b.paid_out_on ? v.date(b.paid_out_on, 'paid_out_on') : null;
+    mode = paidOn ? v.mode(b.mode ?? d.mode) : null;
+  }
+  const amount = b.payout_amount !== undefined && b.payout_amount !== ''
+    ? v.amount(b.payout_amount, 'payout_amount') : d.payout_amount;
+  try {
+    const row = await db.one(
+      `UPDATE chit_draws SET winner_member_id = $2, paid_out_on = $3, mode = $4, payout_amount = $5
+       WHERE id = $1 RETURNING *`,
+      [d.id, winnerId, paidOn, mode, amount]
+    );
+    res.json(row);
+  } catch (err) {
+    if (err.code === '23505') throw bad('This member has already won another month');
+    throw err;
+  }
+});
+
+// PUT /chits/:id/months/:m/draw-date — change the draw date of one month (also moves the late cut-off)
+router.put('/:id/months/:m/draw-date', async (req, res) => {
+  const chit = await getChit(req.userId, req.params.id);
+  const m = monthNo(chit, req.params.m);
+  const date = v.date(req.body.draw_date, 'draw_date');
+  await db.tx(async (c) => {
+    await c.query('UPDATE chit_schedule SET planned_draw_date = $3 WHERE chit_id = $1 AND month_no = $2', [chit.id, m, date]);
+    await c.query('UPDATE chit_draws SET draw_date = $3 WHERE chit_id = $1 AND month_no = $2', [chit.id, m, date]);
+  });
+  res.json({ ok: true, draw_date: date });
 });
 
 // DELETE /chits/:id/months/:m/draw — undo a draw (only before payout)

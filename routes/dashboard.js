@@ -36,7 +36,7 @@ router.get('/', async (req, res) => {
       [uid, t]
     ),
     db.many(
-      `SELECT f.id, f.name, x.cm AS current_month, f.duration_months, f.draw_day, s.month_date, s.payout_amount,
+      `SELECT f.id, f.name, x.cm AS current_month, f.duration_months, f.draw_day, s.month_date, s.payout_amount, s.planned_draw_date,
               st.paid_count, st.members, d.id AS draw_id, wp.name AS winner_name, d.paid_out_on
        FROM chit_funds f
        CROSS JOIN LATERAL (SELECT chit_current_month(f.id, $2::date) AS cm) x
@@ -106,7 +106,7 @@ router.get('/', async (req, res) => {
     today: t,
     interest,
     credits,
-    chits: chits.map((c) => ({ ...c, draw_date: `${c.month_date.slice(0, 8)}${String(c.draw_day).padStart(2, '0')}` })),
+    chits: chits.map((c) => ({ ...c, draw_date: c.planned_draw_date || `${c.month_date.slice(0, 8)}${String(c.draw_day).padStart(2, '0')}` })),
     recent,
     upcoming,
   });
